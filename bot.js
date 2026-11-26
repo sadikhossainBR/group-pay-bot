@@ -18,6 +18,8 @@ const EVENT_FILE = path.join(DATA_DIR, "event.json");
 const BACKUPS_DIR = path.join(DATA_DIR, "backups");
 const PROOFS_DIR = path.join(DATA_DIR, "proofs");
 
+const pendingResetConfirmations = new Map();
+
 function ensureDirs() {
   for (const dir of [BACKUPS_DIR, PROOFS_DIR]) {
     if (!fs.existsSync(dir)) {
@@ -438,9 +440,6 @@ bot.command("paid", async (ctx) => {
 });
 
 // /adduser - Regular users can add a name; owner can also set amount, due date, and account number
-// Usage:
-//   Regular user: /adduser Name [username] [account_number]
-//   Owner/Admin:  /adduser Name username amount [YYYY-MM-DD] [account_number]
 bot.command("adduser", async (ctx) => {
   const parts = (ctx.message.text || "").trim().split(/\s+/);
   const name = parts[1] || "";
@@ -532,7 +531,6 @@ bot.command("adduser", async (ctx) => {
 });
 
 // /deluser - Owner/Admin only: delete a member from users.json
-// Usage: /deluser username_or_name
 bot.command("deluser", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner/admin can delete members.");
@@ -555,6 +553,79 @@ bot.command("deluser", async (ctx) => {
   writeUsers(filtered);
 
   await ctx.reply(`Deleted ${target.name} (${formatMention(target)}) from accounts.`);
+});
+
+// /reset - Owner/Admin only: reset paid amounts for a new month
+// Usage: /reset [YYYY-MM-DD_due_date]
+bot.command("reset", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner/admin can reset the payment list.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  const newDueDate = parts[1] || "";
+
+  if (newDueDate && !parseIsoDateUtc(newDueDate)) {
+    return ctx.reply("Usage: /reset [YYYY-MM-DD]\nExample: /reset 2026-12-25");
+  }
+
+  const token = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  pendingResetConfirmations.set(token, {
+    newDueDate,
+    expiresAt: Date.now() + 5 * 60 * 1000
+  });
+
+  await ctx.reply(
+    `Reset all member paid amounts to 0 for a new month${newDueDate ? ` (new due date: ${newDueDate})` : ""}?`,
+    Markup.inlineKeyboard([
+      [Markup.button.callback("Confirm Reset Payments", `confirm_reset:${token}`)],
+      [Markup.button.callback("Cancel", `cancel_reset:${token}`)]
+    ])
+  );
+});
+
+bot.action(/^confirm_reset:(.+)$/, async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  const token = ctx.match[1];
+  const pending = pendingResetConfirmations.get(token);
+  pendingResetConfirmations.delete(token);
+
+  if (!pending || Date.now() > pending.expiresAt) {
+    await ctx.answerCbQuery("Reset request expired.", { show_alert: true });
+    return ctx.editMessageText("Reset request expired. Run /reset again if needed.");
+  }
+
+  createBackup("before-reset");
+  const users = readUsers();
+
+  for (const u of users) {
+    u.paid = 0;
+    u.amountPaid = 0;
+    u.paidStatus = false;
+    if (pending.newDueDate) {
+      u.dueDate = pending.newDueDate;
+    }
+    u.overdueDays = getDaysAfterEvent(u.dueDate, u.eventTime);
+  }
+
+  writeUsers(users);
+  await ctx.answerCbQuery("Payments reset!");
+  await ctx.editMessageText(
+    `Payment list reset to 0 for ${users.length} member(s)${pending.newDueDate ? ` | Due date set to ${pending.newDueDate}` : ""}.`
+  );
+});
+
+bot.action(/^cancel_reset:(.+)$/, async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  pendingResetConfirmations.delete(ctx.match[1]);
+  await ctx.answerCbQuery("Cancelled.");
+  await ctx.editMessageText("Payment reset cancelled.");
 });
 
 // /winner - Set monthly winner
