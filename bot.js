@@ -203,6 +203,16 @@ function getMonthFolder() {
 const bot = new Telegraf(BOT_TOKEN);
 let savedGroupId = null;
 
+async function safeSendMessage(chatId, text, extra = {}) {
+  if (!chatId || !text) return null;
+  try {
+    return await bot.telegram.sendMessage(chatId, text, extra);
+  } catch (err) {
+    console.error("Failed sending Telegram message:", err.message);
+    return null;
+  }
+}
+
 bot.use(async (ctx, next) => {
   if (ctx.chat && (ctx.chat.type === "group" || ctx.chat.type === "supergroup")) {
     savedGroupId = ctx.chat.id;
@@ -309,7 +319,7 @@ bot.action("callout_past", async (ctx) => {
   }
 
   const targetChatId = savedGroupId || (ctx.chat && ctx.chat.id);
-  await ctx.telegram.sendMessage(targetChatId, msg);
+  await safeSendMessage(targetChatId, msg);
 });
 
 bot.action("callout_all", async (ctx) => {
@@ -327,7 +337,7 @@ bot.action("callout_all", async (ctx) => {
   }
 
   const targetChatId = savedGroupId || (ctx.chat && ctx.chat.id);
-  await ctx.telegram.sendMessage(targetChatId, msg);
+  await safeSendMessage(targetChatId, msg);
 });
 
 bot.on("photo", async (ctx) => {
@@ -356,6 +366,16 @@ bot.on("photo", async (ctx) => {
   }
 });
 
+async function startBotWithRetry(delayMs = 5000) {
+  try {
+    await bot.launch({ dropPendingUpdates: false });
+    console.log("Bot started successfully.");
+  } catch (err) {
+    console.error(`Failed to launch bot (${err.message}). Retrying in ${delayMs / 1000}s...`);
+    setTimeout(() => startBotWithRetry(Math.min(delayMs * 1.5, 30000)), delayMs);
+  }
+}
+
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("OK");
@@ -366,11 +386,14 @@ server.listen(PORT, "0.0.0.0", () => {
 });
 
 ensureDirs();
-bot.launch().then(() => {
-  console.log("Bot started successfully.");
-}).catch((err) => {
-  console.error("Failed to launch bot:", err.message);
-  process.exit(1);
+startBotWithRetry();
+
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled Rejection:", reason && reason.message ? reason.message : reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught Exception:", err && err.message ? err.message : err);
 });
 
 process.once("SIGINT", () => {
