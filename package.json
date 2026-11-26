@@ -1,0 +1,14 @@
+{
+  "name": "group-pay-bot",
+  "version": "1.0.0",
+  "description": "Telegram group payment tracker, event schedule, monthly winners, and callout bot",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js",
+    "check": "node --check bot.js"
+  },
+  "dependencies": {
+    "node-cron": "^3.0.3",
+    "telegraf": "^4.16.3"
+  }
+}
