@@ -393,24 +393,57 @@ bot.command("event", async (ctx) => {
   );
 });
 
-// /paid - Mark payment as paid (or add a payment amount)
+// /paid - Mark payment as paid (accepts from sender's Telegram username or specified username)
 bot.command("paid", async (ctx) => {
-  if (!isOwner(ctx)) {
-    return ctx.reply("Only the bot owner can mark payments as paid.");
-  }
-
   const parts = (ctx.message.text || "").trim().split(/\s+/);
-  const query = parts[1] || "";
-  const rawAmount = parts[2];
-
-  if (!query) {
-    return ctx.reply("Type: /paid username [amount] (example: /paid rahim_user 5000 or /paid rahim_user)");
-  }
-
+  const senderUsername = (ctx.from && ctx.from.username) || "";
+  const senderFirstName = (ctx.from && ctx.from.first_name) || "";
   const users = readUsers();
-  const person = findUser(users, query);
-  if (!person) {
-    return ctx.reply("User not found.");
+
+  let person = null;
+  let rawAmount;
+
+  if (parts.length === 1) {
+    person = findUser(users, senderUsername) || findUser(users, senderFirstName);
+    if (!person) {
+      return ctx.reply(
+        senderUsername
+          ? `No account found for @${senderUsername}. Ask the admin or use /adduser first.`
+          : "Your Telegram account does not have a @username set. Please set a Telegram username or ask the admin."
+      );
+    }
+  } else if (isOwner(ctx)) {
+    const maybeUser = findUser(users, parts[1]);
+    if (maybeUser) {
+      person = maybeUser;
+      rawAmount = parts[2];
+    } else if (!Number.isNaN(Number(parts[1]))) {
+      person = findUser(users, senderUsername) || findUser(users, senderFirstName);
+      rawAmount = parts[1];
+      if (!person) {
+        return ctx.reply(
+          senderUsername
+            ? `No account found for @${senderUsername}.`
+            : "Your Telegram account does not have a @username set."
+        );
+      }
+    } else {
+      return ctx.reply("User not found.");
+    }
+  } else {
+    person = findUser(users, senderUsername) || findUser(users, senderFirstName);
+    if (!person) {
+      return ctx.reply(
+        senderUsername
+          ? `No account found for @${senderUsername}. Ask the admin or use /adduser first.`
+          : "Your Telegram account does not have a @username set."
+      );
+    }
+    if (!Number.isNaN(Number(parts[1]))) {
+      rawAmount = parts[1];
+    } else {
+      return ctx.reply("You can only mark your own payment using /paid or /paid [amount].");
+    }
   }
 
   const target = Number(person.amount || 0);
@@ -556,7 +589,6 @@ bot.command("deluser", async (ctx) => {
 });
 
 // /reset - Owner/Admin only: reset paid amounts for a new month
-// Usage: /reset [YYYY-MM-DD_due_date]
 bot.command("reset", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner/admin can reset the payment list.");
