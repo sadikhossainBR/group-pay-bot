@@ -437,22 +437,58 @@ bot.command("paid", async (ctx) => {
   );
 });
 
-// /adduser - Add or update a member account
+// /adduser - Regular users can add a name; owner can also set amount, due date, and account number
+// Usage:
+//   Regular user: /adduser Name [username] [account_number]
+//   Owner/Admin:  /adduser Name username amount [YYYY-MM-DD] [account_number]
 bot.command("adduser", async (ctx) => {
-  if (!isOwner(ctx)) {
-    return ctx.reply("Only the bot owner can add or update members.");
-  }
-
   const parts = (ctx.message.text || "").trim().split(/\s+/);
-  if (parts.length < 4) {
+  const name = parts[1] || "";
+
+  if (!name) {
     return ctx.reply(
-      "Type: /adduser Name username amount [YYYY-MM-DD] [account_number]\nExample: /adduser Rahim rahim_user 10000 2026-11-26 1911830256827"
+      isOwner(ctx)
+        ? "Type: /adduser Name username amount [YYYY-MM-DD] [account_number]\nExample: /adduser Rahim rahim_user 10000 2026-11-26 1911830256827"
+        : "Type: /adduser YourName [account_number]\nExample: /adduser Rahim 1911830256827"
     );
   }
 
-  const name = parts[1];
-  const username = parts[2].replace(/^@/, "");
-  const amount = Number(parts[3]);
+  const senderUsername = (ctx.from && ctx.from.username) || (ctx.from && ctx.from.first_name) || name;
+  const users = readUsers();
+
+  if (!isOwner(ctx)) {
+    const username = (parts[2] && !/^\d+$/.test(parts[2]) ? parts[2] : senderUsername).replace(/^@/, "");
+    const account = parts[2] && /^\d+$/.test(parts[2]) ? parts[2] : (parts[3] || "");
+
+    let person = findUser(users, username) || findUser(users, name);
+    createBackup("before-adduser");
+
+    if (person) {
+      person.name = name;
+      if (account) person.account = account;
+    } else {
+      person = {
+        name,
+        username,
+        account,
+        amount: 0,
+        paid: 0,
+        amountPaid: 0,
+        dueDate: "",
+        eventTime: "",
+        overdueDays: 0
+      };
+      users.push(person);
+    }
+
+    writeUsers(users);
+    return ctx.reply(
+      `Added member ${person.name} (@${person.username})${person.account ? ` | Acc: ${person.account}` : ""}.`
+    );
+  }
+
+  const username = (parts[2] || senderUsername).replace(/^@/, "");
+  const amount = parts[3] !== undefined ? Number(parts[3]) : 0;
   const dueDate = parts[4] && parseIsoDateUtc(parts[4]) ? parts[4] : "";
   const account = dueDate ? (parts[5] || "") : (parts[4] || "");
 
@@ -464,10 +500,9 @@ bot.command("adduser", async (ctx) => {
     return ctx.reply("Due date must use YYYY-MM-DD format (example: 2026-11-26).");
   }
 
-  const users = readUsers();
   let person = findUser(users, username) || findUser(users, name);
-
   createBackup("before-adduser");
+
   if (person) {
     person.name = name;
     person.username = username;
@@ -494,6 +529,32 @@ bot.command("adduser", async (ctx) => {
   await ctx.reply(
     `Saved member ${person.name} (@${person.username})${person.account ? ` | Acc: ${person.account}` : ""} — Amount: ${person.amount}${person.dueDate ? ` | Due: ${person.dueDate}` : ""}`
   );
+});
+
+// /deluser - Owner/Admin only: delete a member from users.json
+// Usage: /deluser username_or_name
+bot.command("deluser", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner/admin can delete members.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  const query = parts[1] || "";
+  if (!query) {
+    return ctx.reply("Type: /deluser username_or_name (example: /deluser kuku_kuku)");
+  }
+
+  const users = readUsers();
+  const target = findUser(users, query);
+  if (!target) {
+    return ctx.reply("User not found.");
+  }
+
+  createBackup("before-deluser");
+  const filtered = users.filter((u) => u !== target);
+  writeUsers(filtered);
+
+  await ctx.reply(`Deleted ${target.name} (${formatMention(target)}) from accounts.`);
 });
 
 // /winner - Set monthly winner
