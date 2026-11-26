@@ -238,7 +238,7 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-// /accounts - Show all accounts, amounts, and due dates
+// /accounts - Show all accounts, account numbers, amounts, and due dates
 bot.command("accounts", async (ctx) => {
   const users = readUsers();
   if (!users.length) {
@@ -250,7 +250,8 @@ bot.command("accounts", async (ctx) => {
     const target = Number(u.amount || 0);
     const rem = getRemaining(u);
     const dueText = u.dueDate ? `${u.dueDate}${u.eventTime ? ` ${u.eventTime}` : ""}` : "No due date";
-    return `- ${u.name} (${formatMention(u)}): Paid ${paid}/${target} | Left: ${rem} | Due: ${dueText}`;
+    const accText = u.account ? ` | Acc: ${u.account}` : "";
+    return `- ${u.name} (${formatMention(u)})${accText}: Paid ${paid}/${target} | Left: ${rem} | Due: ${dueText}`;
   });
 
   await ctx.reply(lines.join("\n"));
@@ -445,20 +446,21 @@ bot.command("adduser", async (ctx) => {
   const parts = (ctx.message.text || "").trim().split(/\s+/);
   if (parts.length < 4) {
     return ctx.reply(
-      "Type: /adduser Name username amount [YYYY-MM-DD]\nExample: /adduser Rahim rahim_user 10000 2026-11-26"
+      "Type: /adduser Name username amount [YYYY-MM-DD] [account_number]\nExample: /adduser Rahim rahim_user 10000 2026-11-26 1911830256827"
     );
   }
 
   const name = parts[1];
   const username = parts[2].replace(/^@/, "");
   const amount = Number(parts[3]);
-  const dueDate = parts[4] || "";
+  const dueDate = parts[4] && parseIsoDateUtc(parts[4]) ? parts[4] : "";
+  const account = dueDate ? (parts[5] || "") : (parts[4] || "");
 
   if (Number.isNaN(amount) || amount < 0) {
     return ctx.reply("Amount must be a valid number (0 or greater).");
   }
 
-  if (dueDate && !parseIsoDateUtc(dueDate)) {
+  if (parts[4] && !dueDate && /^\d{4}-\d{2}-\d{2}$/.test(parts[4])) {
     return ctx.reply("Due date must use YYYY-MM-DD format (example: 2026-11-26).");
   }
 
@@ -471,11 +473,13 @@ bot.command("adduser", async (ctx) => {
     person.username = username;
     person.amount = amount;
     if (dueDate) person.dueDate = dueDate;
+    if (account) person.account = account;
     person.overdueDays = getDaysAfterEvent(person.dueDate, person.eventTime);
   } else {
     person = {
       name,
       username,
+      account,
       amount,
       paid: 0,
       amountPaid: 0,
@@ -488,7 +492,7 @@ bot.command("adduser", async (ctx) => {
 
   writeUsers(users);
   await ctx.reply(
-    `Saved member ${person.name} (@${person.username}) — Amount: ${person.amount}${person.dueDate ? ` | Due: ${person.dueDate}` : ""}`
+    `Saved member ${person.name} (@${person.username})${person.account ? ` | Acc: ${person.account}` : ""} — Amount: ${person.amount}${person.dueDate ? ` | Due: ${person.dueDate}` : ""}`
   );
 });
 
