@@ -146,9 +146,15 @@ function formatEventLabel(user) {
   return `Due: ${datePart}${timePart}`;
 }
 
+function getPaidAmount(user) {
+  if (typeof user.paid === "number") return user.paid;
+  if (typeof user.amountPaid === "number") return user.amountPaid;
+  return Number(user.paid || user.amountPaid || 0);
+}
+
 function getRemaining(user) {
   const target = Number(user.amount || 0);
-  const paid = Number(user.paid || 0);
+  const paid = getPaidAmount(user);
   return Math.max(0, target - paid);
 }
 
@@ -200,6 +206,18 @@ function getMonthFolder() {
   return `${y}-${m}`;
 }
 
+function findUser(users, query) {
+  const clean = String(query || "").replace(/^@/, "").trim().toLowerCase();
+  if (!clean) return null;
+  return (
+    users.find(
+      (u) =>
+        (u.username && String(u.username).replace(/^@/, "").toLowerCase() === clean) ||
+        (u.name && String(u.name).toLowerCase() === clean)
+    ) || null
+  );
+}
+
 const bot = new Telegraf(BOT_TOKEN);
 let savedGroupId = null;
 
@@ -220,13 +238,7 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-bot.command("event", async (ctx) => {
-  const ev = readEvent();
-  await ctx.reply(
-    `Event: ${ev.title || "Group Event"}\nDate: ${ev.date || "Not set"}\nTime: ${ev.time || "Not set"}`
-  );
-});
-
+// /accounts - Show all accounts, amounts, and due dates
 bot.command("accounts", async (ctx) => {
   const users = readUsers();
   if (!users.length) {
@@ -234,13 +246,73 @@ bot.command("accounts", async (ctx) => {
   }
 
   const lines = users.map((u) => {
-    const rem = u.amount > 0 ? ` | Left: ${getRemaining(u)}` : "";
-    return `- ${u.name} (${formatMention(u)}): Paid ${u.paid || 0}/${u.amount || 0}${rem}`;
+    const paid = getPaidAmount(u);
+    const target = Number(u.amount || 0);
+    const rem = getRemaining(u);
+    const dueText = u.dueDate ? `${u.dueDate}${u.eventTime ? ` ${u.eventTime}` : ""}` : "No due date";
+    return `- ${u.name} (${formatMention(u)}): Paid ${paid}/${target} | Left: ${rem} | Due: ${dueText}`;
   });
 
   await ctx.reply(lines.join("\n"));
 });
 
+// /pending - Show members with pending payments
+bot.command("pending", async (ctx) => {
+  const users = readUsers();
+  const pendingUsers = users.filter((u) => getRemaining(u) > 0);
+
+  if (!pendingUsers.length) {
+    return ctx.reply("No pending payments! Everyone is settled.");
+  }
+
+  const lines = pendingUsers.map((u) => {
+    const paid = getPaidAmount(u);
+    const target = Number(u.amount || 0);
+    const rem = getRemaining(u);
+    const dueText = u.dueDate ? `${u.dueDate}${u.eventTime ? ` ${u.eventTime}` : ""}` : "No due date";
+    return `- ${u.name} (${formatMention(u)}): Left ${rem} (Paid ${paid}/${target}) | Due: ${dueText}`;
+  });
+
+  await ctx.reply(`Pending Payments (${pendingUsers.length}):\n${lines.join("\n")}`);
+});
+
+// /total - Show payment totals and summary
+bot.command("total", async (ctx) => {
+  const users = readUsers();
+  if (!users.length) {
+    return ctx.reply("No member accounts found.");
+  }
+
+  let totalTarget = 0;
+  let totalPaid = 0;
+  let totalRemaining = 0;
+  let paidCount = 0;
+
+  for (const u of users) {
+    const target = Number(u.amount || 0);
+    const paid = getPaidAmount(u);
+    const rem = getRemaining(u);
+    totalTarget += target;
+    totalPaid += paid;
+    totalRemaining += rem;
+    if (target > 0 && rem === 0) {
+      paidCount += 1;
+    }
+  }
+
+  await ctx.reply(
+    [
+      "Payment Summary:",
+      `Members settled: ${paidCount}/${users.length}`,
+      `Total target: ${totalTarget}`,
+      `Total collected: ${totalPaid}`,
+      `Total remaining: ${totalRemaining}`
+    ].join("\n")
+  );
+});
+
+// /due - Set or update a due date and event time
+// Usage: /due username YYYY-MM-DD [HH:MM]
 bot.command("due", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can use /due.");
@@ -248,12 +320,12 @@ bot.command("due", async (ctx) => {
 
   savedGroupId = ctx.chat ? ctx.chat.id : savedGroupId;
   const parts = (ctx.message.text || "").trim().split(/\s+/);
-  const nameOrUser = (parts[1] || "").replace(/^@/, "").toLowerCase();
-  const newDate = parts[2];
+  const nameOrUser = parts[1] || "";
+  const newDate = parts[2] || "";
   const eventTime = parts[3] || "";
 
   if (!nameOrUser || !newDate) {
-    return ctx.reply("Type: /due username YYYY-MM-DD [HH:MM] (example: /due rahim_user 2026-11-26 [18:00])");
+    return ctx.reply("Type: /due username YYYY-MM-DD [HH:MM] (example: /due rahim_user 2026-11-26 18:00)");
   }
 
   if (!parseIsoDateUtc(newDate)) {
@@ -266,12 +338,7 @@ bot.command("due", async (ctx) => {
   }
 
   const users = readUsers();
-  const person = users.find(
-    (u) =>
-      (u.username && u.username.toLowerCase() === nameOrUser) ||
-      (u.name && u.name.toLowerCase() === nameOrUser)
-  );
-
+  const person = findUser(users, nameOrUser);
   if (!person) {
     return ctx.reply("User not found.");
   }
@@ -287,6 +354,215 @@ bot.command("due", async (ctx) => {
   );
 });
 
+// /event - View or set event date and time
+// Usage: /event (view) OR /event YYYY-MM-DD [HH:MM] [Event Title]
+bot.command("event", async (ctx) => {
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  if (parts.length === 1) {
+    const ev = readEvent();
+    return ctx.reply(
+      `Event: ${ev.title || "Group Event"}\nDate: ${ev.date || "Not set"}\nTime: ${ev.time || "Not set"}`
+    );
+  }
+
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can update the event.");
+  }
+
+  const newDate = parts[1] || "";
+  const maybeTime = parts[2] && parseTimeString(parts[2]) ? parseTimeString(parts[2]).formatted : "";
+  const titleStartIndex = maybeTime ? 3 : 2;
+  const newTitle = parts.slice(titleStartIndex).join(" ").trim();
+
+  if (!parseIsoDateUtc(newDate)) {
+    return ctx.reply("Usage:\n/event\n/event YYYY-MM-DD [HH:MM] [Title]");
+  }
+
+  createBackup("before-event");
+  const current = readEvent();
+  const updated = {
+    title: newTitle || current.title || "Monthly Group Event",
+    date: newDate,
+    time: maybeTime || ""
+  };
+  writeEvent(updated);
+
+  await ctx.reply(
+    `Event updated:\nTitle: ${updated.title}\nDate: ${updated.date}\nTime: ${updated.time || "Not set"}`
+  );
+});
+
+// /paid - Mark payment as paid (or add a payment amount / photo proof)
+// Usage: /paid username [amount]
+bot.command("paid", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can mark payments as paid.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  const query = parts[1] || "";
+  const rawAmount = parts[2];
+
+  if (!query) {
+    return ctx.reply("Type: /paid username [amount] (example: /paid rahim_user 5000 or /paid rahim_user)");
+  }
+
+  const users = readUsers();
+  const person = findUser(users, query);
+  if (!person) {
+    return ctx.reply("User not found.");
+  }
+
+  const target = Number(person.amount || 0);
+  const currentPaid = getPaidAmount(person);
+
+  let nextPaid;
+  if (rawAmount !== undefined) {
+    const addAmt = Number(rawAmount);
+    if (Number.isNaN(addAmt) || addAmt <= 0) {
+      return ctx.reply("Please enter a valid positive payment amount.");
+    }
+    nextPaid = currentPaid + addAmt;
+  } else {
+    nextPaid = target > 0 ? target : currentPaid;
+  }
+
+  createBackup("before-paid");
+  person.paid = nextPaid;
+  person.amountPaid = nextPaid;
+  person.paidStatus = target > 0 ? nextPaid >= target : true;
+  writeUsers(users);
+
+  const rem = getRemaining(person);
+  await ctx.reply(
+    `Updated ${person.name} (${formatMention(person)}): Paid ${nextPaid}/${target} | Left: ${rem}`
+  );
+});
+
+// /adduser - Add or update a member account
+// Usage: /adduser Name username amount [YYYY-MM-DD]
+bot.command("adduser", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can add or update members.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  if (parts.length < 4) {
+    return ctx.reply(
+      "Type: /adduser Name username amount [YYYY-MM-DD]\nExample: /adduser Rahim rahim_user 10000 2026-11-26"
+    );
+  }
+
+  const name = parts[1];
+  const username = parts[2].replace(/^@/, "");
+  const amount = Number(parts[3]);
+  const dueDate = parts[4] || "";
+
+  if (Number.isNaN(amount) || amount < 0) {
+    return ctx.reply("Amount must be a valid number (0 or greater).");
+  }
+
+  if (dueDate && !parseIsoDateUtc(dueDate)) {
+    return ctx.reply("Due date must use YYYY-MM-DD format (example: 2026-11-26).");
+  }
+
+  const users = readUsers();
+  let person = findUser(users, username) || findUser(users, name);
+
+  createBackup("before-adduser");
+  if (person) {
+    person.name = name;
+    person.username = username;
+    person.amount = amount;
+    if (dueDate) person.dueDate = dueDate;
+    person.overdueDays = getDaysAfterEvent(person.dueDate, person.eventTime);
+  } else {
+    person = {
+      name,
+      username,
+      amount,
+      paid: 0,
+      amountPaid: 0,
+      dueDate,
+      eventTime: "",
+      overdueDays: dueDate ? getDaysAfterEvent(dueDate, "") : 0
+    };
+    users.push(person);
+  }
+
+  writeUsers(users);
+  await ctx.reply(
+    `Saved member ${person.name} (@${person.username}) — Amount: ${person.amount}${person.dueDate ? ` | Due: ${person.dueDate}` : ""}`
+  );
+});
+
+// /winner - Set monthly winner
+// Usage: /winner username [YYYY-MM] [Note]
+bot.command("winner", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can set the monthly winner.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  const query = parts[1] || "";
+  if (!query) {
+    return ctx.reply("Type: /winner username [YYYY-MM] [Note]\nExample: /winner rahim_user 2026-11");
+  }
+
+  const users = readUsers();
+  const person = findUser(users, query);
+  const displayName = person ? person.name : query.replace(/^@/, "");
+  const cleanUsername = person && person.username ? person.username.replace(/^@/, "") : query.replace(/^@/, "");
+
+  let month = getMonthFolder();
+  let noteStartIdx = 2;
+  if (parts[2] && /^\d{4}-\d{2}$/.test(parts[2])) {
+    month = parts[2];
+    noteStartIdx = 3;
+  }
+  const note = parts.slice(noteStartIdx).join(" ").trim();
+
+  const winners = readWinners();
+  createBackup("before-winner");
+
+  const entry = {
+    month,
+    name: displayName,
+    username: cleanUsername,
+    note,
+    setAt: new Date().toISOString()
+  };
+
+  const existingIdx = winners.findIndex((w) => w.month === month);
+  if (existingIdx >= 0) {
+    winners[existingIdx] = entry;
+  } else {
+    winners.push(entry);
+  }
+
+  writeWinners(winners);
+  await ctx.reply(
+    `Monthly winner for ${month} set to ${displayName}${cleanUsername ? ` (@${cleanUsername})` : ""}${note ? ` — ${note}` : ""}.`
+  );
+});
+
+// /winners - View monthly winners
+bot.command("winners", async (ctx) => {
+  const winners = readWinners();
+  if (!winners.length) {
+    return ctx.reply("No monthly winners recorded yet.");
+  }
+
+  const lines = winners.map((w) => {
+    const handle = w.username ? ` (@${String(w.username).replace(/^@/, "")})` : "";
+    const notePart = w.note ? ` — ${w.note}` : "";
+    return `- ${w.month || "Unknown"}: ${w.name || "Member"}${handle}${notePart}`;
+  });
+
+  await ctx.reply(`Monthly Winners:\n${lines.join("\n")}`);
+});
+
+// /callout - Trigger callout menu
 bot.command("callout", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can trigger /callout.");
