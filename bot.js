@@ -312,7 +312,6 @@ bot.command("total", async (ctx) => {
 });
 
 // /due - Set or update a due date and event time
-// Usage: /due username YYYY-MM-DD [HH:MM]
 bot.command("due", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can use /due.");
@@ -355,7 +354,6 @@ bot.command("due", async (ctx) => {
 });
 
 // /event - View or set event date and time
-// Usage: /event (view) OR /event YYYY-MM-DD [HH:MM] [Event Title]
 bot.command("event", async (ctx) => {
   const parts = (ctx.message.text || "").trim().split(/\s+/);
   if (parts.length === 1) {
@@ -392,8 +390,7 @@ bot.command("event", async (ctx) => {
   );
 });
 
-// /paid - Mark payment as paid (or add a payment amount / photo proof)
-// Usage: /paid username [amount]
+// /paid - Mark payment as paid (or add a payment amount)
 bot.command("paid", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can mark payments as paid.");
@@ -440,7 +437,6 @@ bot.command("paid", async (ctx) => {
 });
 
 // /adduser - Add or update a member account
-// Usage: /adduser Name username amount [YYYY-MM-DD]
 bot.command("adduser", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can add or update members.");
@@ -497,7 +493,6 @@ bot.command("adduser", async (ctx) => {
 });
 
 // /winner - Set monthly winner
-// Usage: /winner username [YYYY-MM] [Note]
 bot.command("winner", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can set the monthly winner.");
@@ -614,6 +609,29 @@ bot.action("callout_all", async (ctx) => {
 
   const targetChatId = savedGroupId || (ctx.chat && ctx.chat.id);
   await safeSendMessage(targetChatId, msg);
+});
+
+// Delete group text messages that do not start with a command ("/")
+bot.on("text", async (ctx, next) => {
+  const chatType = ctx.chat && ctx.chat.type;
+  if (chatType !== "group" && chatType !== "supergroup") {
+    return next();
+  }
+
+  if (isOwner(ctx)) {
+    return next();
+  }
+
+  const text = (ctx.message && ctx.message.text) || "";
+  if (text.trim().startsWith("/")) {
+    return next();
+  }
+
+  try {
+    await ctx.deleteMessage();
+  } catch (err) {
+    console.error("Failed to delete non-command message:", err.message);
+  }
 });
 
 bot.on("photo", async (ctx) => {
