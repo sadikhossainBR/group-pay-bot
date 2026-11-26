@@ -372,7 +372,7 @@ function buildCalloutMessage(targets) {
     })
     .join("\n");
 
-  return `${mentions}\nআব্বে হালা, টাকা কই?\n${dayLines}`;
+  return `${mentions}\nভাই টাকা কি দিবেন ? 😒\n${dayLines}`;
 }
 
 function getPendingCallout(users) {
