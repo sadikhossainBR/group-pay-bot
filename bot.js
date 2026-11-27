@@ -44,7 +44,8 @@ function writeJson(filePath, data) {
 }
 
 function readUsers() {
-  return readJson(USERS_FILE, []);
+  const data = readJson(USERS_FILE, []);
+  return Array.isArray(data) ? data : [];
 }
 
 function writeUsers(users) {
@@ -52,7 +53,8 @@ function writeUsers(users) {
 }
 
 function readWinners() {
-  return readJson(WINNERS_FILE, []);
+  const data = readJson(WINNERS_FILE, []);
+  return Array.isArray(data) ? data : [];
 }
 
 function writeWinners(winners) {
@@ -210,14 +212,19 @@ function getMonthFolder() {
 
 function findUser(users, query) {
   const clean = String(query || "").replace(/^@/, "").trim().toLowerCase();
-  if (!clean) return null;
-  return (
-    users.find(
-      (u) =>
-        (u.username && String(u.username).replace(/^@/, "").toLowerCase() === clean) ||
-        (u.name && String(u.name).toLowerCase() === clean)
-    ) || null
+  if (!clean || !Array.isArray(users)) return null;
+
+  const exact = users.find(
+    (u) =>
+      (u.username && String(u.username).replace(/^@/, "").trim().toLowerCase() === clean) ||
+      (u.name && String(u.name).trim().toLowerCase() === clean)
   );
+  if (exact) return exact;
+
+  const partialMatches = users.filter(
+    (u) => u.name && String(u.name).toLowerCase().includes(clean)
+  );
+  return partialMatches.length === 1 ? partialMatches[0] : null;
 }
 
 const bot = new Telegraf(BOT_TOKEN);
@@ -666,47 +673,61 @@ bot.command("winner", async (ctx) => {
     return ctx.reply("Only the bot owner can set the monthly winner.");
   }
 
-  const parts = (ctx.message.text || "").trim().split(/\s+/);
-  const query = parts[1] || "";
-  if (!query) {
-    return ctx.reply("Type: /winner username [YYYY-MM] [Note]\nExample: /winner rahim_user 2026-11");
+  try {
+    const parts = (ctx.message.text || "").trim().split(/\s+/);
+    const query = parts[1] || "";
+    if (!query) {
+      return ctx.reply("Type: /winner username [YYYY-MM] [Note]\nExample: /winner rahim_user 2026-11");
+    }
+
+    const users = readUsers();
+    const person = findUser(users, query);
+    const fallbackClean = String(query).replace(/^@/, "").trim();
+    const displayName = person && person.name ? String(person.name) : fallbackClean;
+    const cleanUsername =
+      person &&
+      person.username !== undefined &&
+      person.username !== null &&
+      String(person.username).trim() !== ""
+        ? String(person.username).replace(/^@/, "").trim()
+        : fallbackClean;
+
+    let month = getMonthFolder();
+    let noteStartIdx = 2;
+    if (parts[2] && /^\d{4}-\d{2}$/.test(parts[2])) {
+      month = parts[2];
+      noteStartIdx = 3;
+    }
+    const note = parts.slice(noteStartIdx).join(" ").trim();
+
+    const winners = readWinners();
+    createBackup("before-winner");
+
+    const entry = {
+      month,
+      name: displayName,
+      username: cleanUsername,
+      note,
+      setAt: new Date().toISOString()
+    };
+
+    const existingIdx = winners.findIndex((w) => w && w.month === month);
+    if (existingIdx >= 0) {
+      winners[existingIdx] = entry;
+    } else {
+      winners.push(entry);
+    }
+
+    writeWinners(winners);
+
+    const matchStatus = person ? "" : " (not in /accounts list)";
+    await ctx.reply(
+      `Monthly winner for ${month} set to ${displayName}${cleanUsername ? ` (@${cleanUsername})` : ""}${note ? ` — ${note}` : ""}${matchStatus}.`
+    );
+  } catch (err) {
+    console.error("Error in /winner:", err);
+    await ctx.reply(`Failed to set winner: ${err.message}`);
   }
-
-  const users = readUsers();
-  const person = findUser(users, query);
-  const displayName = person ? person.name : query.replace(/^@/, "");
-  const cleanUsername = person && person.username ? person.username.replace(/^@/, "") : query.replace(/^@/, "");
-
-  let month = getMonthFolder();
-  let noteStartIdx = 2;
-  if (parts[2] && /^\d{4}-\d{2}$/.test(parts[2])) {
-    month = parts[2];
-    noteStartIdx = 3;
-  }
-  const note = parts.slice(noteStartIdx).join(" ").trim();
-
-  const winners = readWinners();
-  createBackup("before-winner");
-
-  const entry = {
-    month,
-    name: displayName,
-    username: cleanUsername,
-    note,
-    setAt: new Date().toISOString()
-  };
-
-  const existingIdx = winners.findIndex((w) => w.month === month);
-  if (existingIdx >= 0) {
-    winners[existingIdx] = entry;
-  } else {
-    winners.push(entry);
-  }
-
-  writeWinners(winners);
-  await ctx.reply(
-    `Monthly winner for ${month} set to ${displayName}${cleanUsername ? ` (@${cleanUsername})` : ""}${note ? ` — ${note}` : ""}.`
-  );
 });
 
 // /winners - View monthly winners
@@ -826,6 +847,10 @@ bot.on("photo", async (ctx) => {
   } catch (err) {
     console.error("Error saving payment proof:", err.message);
   }
+});
+
+bot.catch((err, ctx) => {
+  console.error(`Bot error for ${ctx.updateType}:`, err);
 });
 
 async function startBotWithRetry(delayMs = 5000) {
