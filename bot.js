@@ -1,6 +1,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const { DatabaseSync } = require("node:sqlite");
 const { Telegraf, Markup } = require("telegraf");
 
 const BOT_TOKEN = process.env.BOT_TOKEN || "7959668090:AAF95n32EM7ZDMg8_EKD3XnBk7B4PWpeVy0";
@@ -12,6 +13,7 @@ if (!process.env.TZ) {
 }
 
 const DATA_DIR = __dirname;
+const DB_FILE = path.join(DATA_DIR, "bot.db");
 const USERS_FILE = path.join(DATA_DIR, "users.json");
 const WINNERS_FILE = path.join(DATA_DIR, "winners.json");
 const EVENT_FILE = path.join(DATA_DIR, "event.json");
@@ -19,6 +21,9 @@ const BACKUPS_DIR = path.join(DATA_DIR, "backups");
 const PROOFS_DIR = path.join(DATA_DIR, "proofs");
 
 const pendingResetConfirmations = new Map();
+const pendingWinnerResetConfirmations = new Map();
+
+let db;
 
 function ensureDirs() {
   for (const dir of [BACKUPS_DIR, PROOFS_DIR]) {
@@ -39,38 +44,194 @@ function readJson(filePath, fallback) {
   }
 }
 
-function writeJson(filePath, data) {
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+function getTodayIsoLocal() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function initDb() {
+  ensureDirs();
+  db = new DatabaseSync(DB_FILE);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      username TEXT DEFAULT '',
+      account TEXT DEFAULT '',
+      amount REAL DEFAULT 0,
+      paid REAL DEFAULT 0,
+      amountPaid REAL DEFAULT 0,
+      paidStatus INTEGER DEFAULT 0,
+      dueDate TEXT DEFAULT '',
+      eventTime TEXT DEFAULT '',
+      overdueDays INTEGER DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS winners (
+      month TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      username TEXT DEFAULT '',
+      note TEXT DEFAULT '',
+      eventDate TEXT DEFAULT '',
+      overallTarget REAL DEFAULT 0,
+      overallCollected REAL DEFAULT 0,
+      overallRemaining REAL DEFAULT 0,
+      setAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS event_info (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      title TEXT NOT NULL,
+      date TEXT DEFAULT '',
+      time TEXT DEFAULT ''
+    );
+  `);
+
+  // Safe migration if winners table existed before new columns were added
+  const winnerCols = db.prepare("PRAGMA table_info(winners)").all().map((c) => c.name);
+  if (!winnerCols.includes("eventDate")) {
+    db.exec("ALTER TABLE winners ADD COLUMN eventDate TEXT DEFAULT ''");
+  }
+  if (!winnerCols.includes("overallTarget")) {
+    db.exec("ALTER TABLE winners ADD COLUMN overallTarget REAL DEFAULT 0");
+  }
+  if (!winnerCols.includes("overallCollected")) {
+    db.exec("ALTER TABLE winners ADD COLUMN overallCollected REAL DEFAULT 0");
+  }
+  if (!winnerCols.includes("overallRemaining")) {
+    db.exec("ALTER TABLE winners ADD COLUMN overallRemaining REAL DEFAULT 0");
+  }
+
+  const userCount = db.prepare("SELECT COUNT(*) AS cnt FROM users").get().cnt;
+  if (userCount === 0) {
+    const legacyUsers = readJson(USERS_FILE, []);
+    if (Array.isArray(legacyUsers) && legacyUsers.length > 0) {
+      writeUsers(legacyUsers);
+    }
+  }
+
+  const winnerCount = db.prepare("SELECT COUNT(*) AS cnt FROM winners").get().cnt;
+  if (winnerCount === 0) {
+    const legacyWinners = readJson(WINNERS_FILE, []);
+    if (Array.isArray(legacyWinners) && legacyWinners.length > 0) {
+      writeWinners(legacyWinners);
+    }
+  }
+
+  const evRow = db.prepare("SELECT id FROM event_info WHERE id = 1").get();
+  if (!evRow) {
+    const legacyEvent = readJson(EVENT_FILE, {
+      title: "Monthly Group Event",
+      date: "",
+      time: ""
+    });
+    writeEvent(legacyEvent);
+  }
 }
 
 function readUsers() {
-  const data = readJson(USERS_FILE, []);
-  return Array.isArray(data) ? data : [];
+  return db.prepare("SELECT * FROM users ORDER BY id ASC").all().map((r) => ({
+    ...r,
+    paidStatus: Boolean(r.paidStatus)
+  }));
 }
 
 function writeUsers(users) {
-  writeJson(USERS_FILE, users);
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM users").run();
+    const insert = db.prepare(`
+      INSERT INTO users (
+        name, username, account, amount, paid, amountPaid, paidStatus, dueDate, eventTime, overdueDays
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const u of users || []) {
+      const paidVal = Number(u.paid ?? u.amountPaid ?? 0);
+      const targetVal = Number(u.amount ?? 0);
+      const statusInt = u.paidStatus ?? (targetVal > 0 && paidVal >= targetVal) ? 1 : 0;
+      insert.run(
+        String(u.name || "Member"),
+        String(u.username || ""),
+        String(u.account || ""),
+        targetVal,
+        paidVal,
+        paidVal,
+        statusInt,
+        String(u.dueDate || ""),
+        String(u.eventTime || ""),
+        Number(u.overdueDays || 0)
+      );
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 function readWinners() {
-  const data = readJson(WINNERS_FILE, []);
-  return Array.isArray(data) ? data : [];
+  return db
+    .prepare(
+      "SELECT month, name, username, note, eventDate, overallTarget, overallCollected, overallRemaining, setAt FROM winners ORDER BY month ASC"
+    )
+    .all();
 }
 
 function writeWinners(winners) {
-  writeJson(WINNERS_FILE, winners);
+  db.exec("BEGIN");
+  try {
+    db.prepare("DELETE FROM winners").run();
+    const insert = db.prepare(`
+      INSERT INTO winners (
+        month, name, username, note, eventDate, overallTarget, overallCollected, overallRemaining, setAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const w of winners || []) {
+      if (!w || !w.month) continue;
+      insert.run(
+        String(w.month),
+        String(w.name || "Member"),
+        String(w.username || ""),
+        String(w.note || ""),
+        String(w.eventDate || ""),
+        Number(w.overallTarget || 0),
+        Number(w.overallCollected || 0),
+        Number(w.overallRemaining || 0),
+        String(w.setAt || new Date().toISOString())
+      );
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 function readEvent() {
-  return readJson(EVENT_FILE, {
+  const row = db.prepare("SELECT title, date, time FROM event_info WHERE id = 1").get();
+  return row || {
     title: "Monthly Group Event",
     date: "",
     time: ""
-  });
+  };
 }
 
 function writeEvent(ev) {
-  writeJson(EVENT_FILE, ev);
+  db.prepare(`
+    INSERT INTO event_info (id, title, date, time)
+    VALUES (1, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      title = excluded.title,
+      date = excluded.date,
+      time = excluded.time
+  `).run(
+    String(ev.title || "Monthly Group Event"),
+    String(ev.date || ""),
+    String(ev.time || "")
+  );
 }
 
 function createBackup(tag = "snapshot") {
@@ -79,11 +240,9 @@ function createBackup(tag = "snapshot") {
   const folder = path.join(BACKUPS_DIR, `${stamp}_${tag}`);
   fs.mkdirSync(folder, { recursive: true });
 
-  for (const file of [USERS_FILE, WINNERS_FILE, EVENT_FILE]) {
-    if (fs.existsSync(file)) {
-      fs.copyFileSync(file, path.join(folder, path.basename(file)));
-    }
-  }
+  fs.writeFileSync(path.join(folder, "users.json"), JSON.stringify(readUsers(), null, 2), "utf8");
+  fs.writeFileSync(path.join(folder, "winners.json"), JSON.stringify(readWinners(), null, 2), "utf8");
+  fs.writeFileSync(path.join(folder, "event.json"), JSON.stringify(readEvent(), null, 2), "utf8");
   return folder;
 }
 
@@ -123,33 +282,6 @@ function parseTimeString(timeStr) {
   };
 }
 
-function getDaysAfterEvent(dueDate, eventTime) {
-  const parsed = parseIsoDateUtc(dueDate);
-  if (!parsed) return 0;
-
-  const now = new Date();
-  const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-  const dueUtc = parsed.getTime();
-  const diffDays = Math.floor((todayUtc - dueUtc) / 86400000);
-
-  if (diffDays > 0) return diffDays;
-  if (diffDays === 0 && eventTime) {
-    const t = parseTimeString(eventTime);
-    if (t) {
-      const nowMinutes = now.getHours() * 60 + now.getMinutes();
-      const targetMinutes = t.hour * 60 + t.minute;
-      if (nowMinutes > targetMinutes) return 1;
-    }
-  }
-  return 0;
-}
-
-function formatEventLabel(user) {
-  const datePart = user.dueDate || "No date";
-  const timePart = user.eventTime ? ` ${user.eventTime}` : "";
-  return `Due: ${datePart}${timePart}`;
-}
-
 function getPaidAmount(user) {
   if (typeof user.paid === "number") return user.paid;
   if (typeof user.amountPaid === "number") return user.amountPaid;
@@ -162,12 +294,73 @@ function getRemaining(user) {
   return Math.max(0, target - paid);
 }
 
+function getPaymentSummary(users) {
+  let totalTarget = 0;
+  let totalPaid = 0;
+  let totalRemaining = 0;
+  let paidCount = 0;
+
+  for (const u of users || []) {
+    const target = Number(u.amount || 0);
+    const paid = getPaidAmount(u);
+    const rem = getRemaining(u);
+    totalTarget += target;
+    totalPaid += paid;
+    totalRemaining += rem;
+    if (target > 0 && rem === 0) {
+      paidCount += 1;
+    }
+  }
+
+  return {
+    totalUsers: (users || []).length,
+    paidCount,
+    totalTarget,
+    totalPaid,
+    totalRemaining
+  };
+}
+
+// Finds the reference event/winner declaration date (no per-user due date required)
+function getActiveEventAnchorDate() {
+  const ev = readEvent();
+  if (ev && ev.date && parseIsoDateUtc(ev.date)) {
+    return ev.date;
+  }
+  const winners = readWinners();
+  if (winners.length > 0) {
+    const latest = winners[winners.length - 1];
+    if (latest && latest.eventDate && parseIsoDateUtc(latest.eventDate)) {
+      return latest.eventDate;
+    }
+    if (latest && latest.setAt) {
+      const isoFromSetAt = String(latest.setAt).slice(0, 10);
+      if (parseIsoDateUtc(isoFromSetAt)) return isoFromSetAt;
+    }
+  }
+  return "";
+}
+
+// Counts days elapsed AFTER the event/winner declaration date
+function getDaysAfterEvent(anchorDateOverride) {
+  const anchor = anchorDateOverride || getActiveEventAnchorDate();
+  const parsed = parseIsoDateUtc(anchor);
+  if (!parsed) return 0;
+
+  const todayLocal = parseIsoDateUtc(getTodayIsoLocal());
+  if (!todayLocal) return 0;
+
+  const diffDays = Math.floor((todayLocal.getTime() - parsed.getTime()) / 86400000);
+  return diffDays > 0 ? diffDays : 0;
+}
+
 function syncOverdueDays(users, persist = true) {
+  const days = getDaysAfterEvent();
   let changed = 0;
   for (const u of users) {
-    const days = getDaysAfterEvent(u.dueDate, u.eventTime);
-    if (u.overdueDays !== days) {
-      u.overdueDays = days;
+    const effectiveDays = getRemaining(u) > 0 ? days : 0;
+    if (u.overdueDays !== effectiveDays) {
+      u.overdueDays = effectiveDays;
       changed += 1;
     }
   }
@@ -180,16 +373,21 @@ function syncOverdueDays(users, persist = true) {
 function buildCalloutMessage(targets) {
   if (!targets || targets.length === 0) return null;
 
+  const anchorDate = getActiveEventAnchorDate();
+  const daysAfter = getDaysAfterEvent(anchorDate);
   const mentions = targets.map(formatMention).join(" ");
+
   const dayLines = targets
     .map((u) => {
-      const days = getDaysAfterEvent(u.dueDate, u.eventTime);
-      const rem = u.amount > 0 ? ` | Left: ${getRemaining(u)}` : "";
+      const rem = getRemaining(u);
+      const remText = u.amount > 0 ? ` | Left: ${rem}` : "";
       const dayLabel =
-        days > 0
-          ? `${days} day${days === 1 ? "" : "s"} after event`
-          : `${formatEventLabel(u)}`;
-      return `- ${u.name} (${dayLabel}${rem})`;
+        daysAfter > 0
+          ? `${daysAfter} day${daysAfter === 1 ? "" : "s"} after event`
+          : anchorDate
+            ? `Event day (${anchorDate})`
+            : "Unpaid";
+      return `- ${u.name} (${dayLabel}${remText})`;
     })
     .join("\n");
 
@@ -247,26 +445,27 @@ bot.use(async (ctx, next) => {
   return next();
 });
 
-// /accounts - Show all accounts, account numbers, amounts, and due dates
+// /accounts - Show all accounts, account numbers, and amounts (no due date required)
 bot.command("accounts", async (ctx) => {
   const users = readUsers();
   if (!users.length) {
     return ctx.reply("No member accounts found.");
   }
 
+  syncOverdueDays(users, false);
   const lines = users.map((u) => {
     const paid = getPaidAmount(u);
     const target = Number(u.amount || 0);
     const rem = getRemaining(u);
-    const dueText = u.dueDate ? `${u.dueDate}${u.eventTime ? ` ${u.eventTime}` : ""}` : "No due date";
     const accText = u.account ? ` | Acc: ${u.account}` : "";
-    return `- ${u.name} (${formatMention(u)})${accText}: Paid ${paid}/${target} | Left: ${rem} | Due: ${dueText}`;
+    const overdueText = rem > 0 && u.overdueDays > 0 ? ` | Overdue: ${u.overdueDays}d` : "";
+    return `- ${u.name} (${formatMention(u)})${accText}: Paid ${paid}/${target} | Left: ${rem}${overdueText}`;
   });
 
   await ctx.reply(lines.join("\n"));
 });
 
-// /pending - Show members with pending payments
+// /pending - Show members with pending payments and days past event declaration
 bot.command("pending", async (ctx) => {
   const users = readUsers();
   const pendingUsers = users.filter((u) => getRemaining(u) > 0);
@@ -275,101 +474,48 @@ bot.command("pending", async (ctx) => {
     return ctx.reply("No pending payments! Everyone is settled.");
   }
 
+  const daysAfter = getDaysAfterEvent();
   const lines = pendingUsers.map((u) => {
     const paid = getPaidAmount(u);
     const target = Number(u.amount || 0);
     const rem = getRemaining(u);
-    const dueText = u.dueDate ? `${u.dueDate}${u.eventTime ? ` ${u.eventTime}` : ""}` : "No due date";
-    return `- ${u.name} (${formatMention(u)}): Left ${rem} (Paid ${paid}/${target}) | Due: ${dueText}`;
+    const dayText = daysAfter > 0 ? ` | ${daysAfter}d after event` : "";
+    return `- ${u.name} (${formatMention(u)}): Left ${rem} (Paid ${paid}/${target})${dayText}`;
   });
 
   await ctx.reply(`Pending Payments (${pendingUsers.length}):\n${lines.join("\n")}`);
 });
 
-// /total - Show payment totals and summary
+// /total - Show overall payment totals and summary
 bot.command("total", async (ctx) => {
   const users = readUsers();
   if (!users.length) {
     return ctx.reply("No member accounts found.");
   }
 
-  let totalTarget = 0;
-  let totalPaid = 0;
-  let totalRemaining = 0;
-  let paidCount = 0;
-
-  for (const u of users) {
-    const target = Number(u.amount || 0);
-    const paid = getPaidAmount(u);
-    const rem = getRemaining(u);
-    totalTarget += target;
-    totalPaid += paid;
-    totalRemaining += rem;
-    if (target > 0 && rem === 0) {
-      paidCount += 1;
-    }
-  }
+  const summary = getPaymentSummary(users);
+  const daysAfter = getDaysAfterEvent();
 
   await ctx.reply(
     [
-      "Payment Summary:",
-      `Members settled: ${paidCount}/${users.length}`,
-      `Total target: ${totalTarget}`,
-      `Total collected: ${totalPaid}`,
-      `Total remaining: ${totalRemaining}`
+      "Overall Payment Summary:",
+      `Members settled: ${summary.paidCount}/${summary.totalUsers}`,
+      `Overall target: ${summary.totalTarget}`,
+      `Overall collected: ${summary.totalPaid}`,
+      `Overall remaining: ${summary.totalRemaining}`,
+      `Days after event: ${daysAfter}`
     ].join("\n")
   );
 });
 
-// /due - Set or update a due date and event time
-bot.command("due", async (ctx) => {
-  if (!isOwner(ctx)) {
-    return ctx.reply("Only the bot owner can use /due.");
-  }
-
-  savedGroupId = ctx.chat ? ctx.chat.id : savedGroupId;
-  const parts = (ctx.message.text || "").trim().split(/\s+/);
-  const nameOrUser = parts[1] || "";
-  const newDate = parts[2] || "";
-  const eventTime = parts[3] || "";
-
-  if (!nameOrUser || !newDate) {
-    return ctx.reply("Type: /due username YYYY-MM-DD [HH:MM] (example: /due rahim_user 2026-11-26 18:00)");
-  }
-
-  if (!parseIsoDateUtc(newDate)) {
-    return ctx.reply("Please use YYYY-MM-DD date format (example: 2026-11-26).");
-  }
-
-  const parsedTime = eventTime ? parseTimeString(eventTime) : null;
-  if (eventTime && !parsedTime) {
-    return ctx.reply("Please use HH:MM 24-hour time format (example: 18:00).");
-  }
-
-  const users = readUsers();
-  const person = findUser(users, nameOrUser);
-  if (!person) {
-    return ctx.reply("User not found.");
-  }
-
-  createBackup("before-due");
-  person.dueDate = newDate;
-  person.eventTime = parsedTime ? parsedTime.formatted : "";
-  syncOverdueDays(users, false);
-  writeUsers(users);
-
-  await ctx.reply(
-    `Updated due date for ${person.name} to ${person.dueDate}${person.eventTime ? ` at ${person.eventTime}` : ""}.`
-  );
-});
-
-// /event - View or set event date and time
+// /event - View or set event date/title (starts post-event overdue count)
 bot.command("event", async (ctx) => {
   const parts = (ctx.message.text || "").trim().split(/\s+/);
   if (parts.length === 1) {
     const ev = readEvent();
+    const daysAfter = getDaysAfterEvent(ev.date);
     return ctx.reply(
-      `Event: ${ev.title || "Group Event"}\nDate: ${ev.date || "Not set"}\nTime: ${ev.time || "Not set"}`
+      `Event: ${ev.title || "Group Event"}\nEvent Date: ${ev.date || "Not set"}\nDays After Event: ${daysAfter}`
     );
   }
 
@@ -383,7 +529,7 @@ bot.command("event", async (ctx) => {
   const newTitle = parts.slice(titleStartIndex).join(" ").trim();
 
   if (!parseIsoDateUtc(newDate)) {
-    return ctx.reply("Usage:\n/event\n/event YYYY-MM-DD [HH:MM] [Title]");
+    return ctx.reply("Usage:\n/event\n/event YYYY-MM-DD [Title]");
   }
 
   createBackup("before-event");
@@ -395,8 +541,11 @@ bot.command("event", async (ctx) => {
   };
   writeEvent(updated);
 
+  const users = readUsers();
+  syncOverdueDays(users, true);
+
   await ctx.reply(
-    `Event updated:\nTitle: ${updated.title}\nDate: ${updated.date}\nTime: ${updated.time || "Not set"}`
+    `Event declared/updated:\nTitle: ${updated.title}\nEvent Date: ${updated.date}\nDays After Event: ${getDaysAfterEvent(updated.date)}`
   );
 });
 
@@ -471,6 +620,7 @@ bot.command("paid", async (ctx) => {
   person.paid = nextPaid;
   person.amountPaid = nextPaid;
   person.paidStatus = target > 0 ? nextPaid >= target : true;
+  person.overdueDays = getRemaining(person) > 0 ? getDaysAfterEvent() : 0;
   writeUsers(users);
 
   const rem = getRemaining(person);
@@ -479,7 +629,7 @@ bot.command("paid", async (ctx) => {
   );
 });
 
-// /adduser - Regular users can add a name; owner can also set amount, due date, and account number
+// /adduser - Regular users can add a name; owner can also set amount and account number (no due date required)
 bot.command("adduser", async (ctx) => {
   const parts = (ctx.message.text || "").trim().split(/\s+/);
   const name = parts[1] || "";
@@ -487,7 +637,7 @@ bot.command("adduser", async (ctx) => {
   if (!name) {
     return ctx.reply(
       isOwner(ctx)
-        ? "Type: /adduser Name username amount [YYYY-MM-DD] [account_number]\nExample: /adduser Rahim rahim_user 10000 2026-11-26 1911830256827"
+        ? "Type: /adduser Name username amount [account_number]\nExample: /adduser Rahim rahim_user 10000 1911830256827"
         : "Type: /adduser YourName [account_number]\nExample: /adduser Rahim 1911830256827"
     );
   }
@@ -527,16 +677,13 @@ bot.command("adduser", async (ctx) => {
   }
 
   const username = (parts[2] || senderUsername).replace(/^@/, "");
-  const amount = parts[3] !== undefined ? Number(parts[3]) : 0;
-  const dueDate = parts[4] && parseIsoDateUtc(parts[4]) ? parts[4] : "";
-  const account = dueDate ? (parts[5] || "") : (parts[4] || "");
+  const amount = parts[3] !== undefined && !Number.isNaN(Number(parts[3])) ? Number(parts[3]) : 0;
+  const account =
+    parts[4] ||
+    (parts[3] !== undefined && Number.isNaN(Number(parts[3])) ? parts[3] : "");
 
   if (Number.isNaN(amount) || amount < 0) {
     return ctx.reply("Amount must be a valid number (0 or greater).");
-  }
-
-  if (parts[4] && !dueDate && /^\d{4}-\d{2}-\d{2}$/.test(parts[4])) {
-    return ctx.reply("Due date must use YYYY-MM-DD format (example: 2026-11-26).");
   }
 
   let person = findUser(users, username) || findUser(users, name);
@@ -546,9 +693,8 @@ bot.command("adduser", async (ctx) => {
     person.name = name;
     person.username = username;
     person.amount = amount;
-    if (dueDate) person.dueDate = dueDate;
     if (account) person.account = account;
-    person.overdueDays = getDaysAfterEvent(person.dueDate, person.eventTime);
+    person.overdueDays = getRemaining(person) > 0 ? getDaysAfterEvent() : 0;
   } else {
     person = {
       name,
@@ -557,20 +703,20 @@ bot.command("adduser", async (ctx) => {
       amount,
       paid: 0,
       amountPaid: 0,
-      dueDate,
+      dueDate: "",
       eventTime: "",
-      overdueDays: dueDate ? getDaysAfterEvent(dueDate, "") : 0
+      overdueDays: 0
     };
     users.push(person);
   }
 
   writeUsers(users);
   await ctx.reply(
-    `Saved member ${person.name} (@${person.username})${person.account ? ` | Acc: ${person.account}` : ""} — Amount: ${person.amount}${person.dueDate ? ` | Due: ${person.dueDate}` : ""}`
+    `Saved member ${person.name} (@${person.username})${person.account ? ` | Acc: ${person.account}` : ""} — Amount: ${person.amount}`
   );
 });
 
-// /deluser - Owner/Admin only: delete a member from users.json
+// /deluser - Owner/Admin only: delete a member from users
 bot.command("deluser", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner/admin can delete members.");
@@ -601,21 +747,13 @@ bot.command("reset", async (ctx) => {
     return ctx.reply("Only the bot owner/admin can reset the payment list.");
   }
 
-  const parts = (ctx.message.text || "").trim().split(/\s+/);
-  const newDueDate = parts[1] || "";
-
-  if (newDueDate && !parseIsoDateUtc(newDueDate)) {
-    return ctx.reply("Usage: /reset [YYYY-MM-DD]\nExample: /reset 2026-12-25");
-  }
-
   const token = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   pendingResetConfirmations.set(token, {
-    newDueDate,
     expiresAt: Date.now() + 5 * 60 * 1000
   });
 
   await ctx.reply(
-    `Reset all member paid amounts to 0 for a new month${newDueDate ? ` (new due date: ${newDueDate})` : ""}?`,
+    "Reset all member paid amounts to 0 for a new month?",
     Markup.inlineKeyboard([
       [Markup.button.callback("Confirm Reset Payments", `confirm_reset:${token}`)],
       [Markup.button.callback("Cancel", `cancel_reset:${token}`)]
@@ -644,17 +782,12 @@ bot.action(/^confirm_reset:(.+)$/, async (ctx) => {
     u.paid = 0;
     u.amountPaid = 0;
     u.paidStatus = false;
-    if (pending.newDueDate) {
-      u.dueDate = pending.newDueDate;
-    }
-    u.overdueDays = getDaysAfterEvent(u.dueDate, u.eventTime);
+    u.overdueDays = getDaysAfterEvent();
   }
 
   writeUsers(users);
   await ctx.answerCbQuery("Payments reset!");
-  await ctx.editMessageText(
-    `Payment list reset to 0 for ${users.length} member(s)${pending.newDueDate ? ` | Due date set to ${pending.newDueDate}` : ""}.`
-  );
+  await ctx.editMessageText(`Payment list reset to 0 for ${users.length} member(s).`);
 });
 
 bot.action(/^cancel_reset:(.+)$/, async (ctx) => {
@@ -667,7 +800,7 @@ bot.action(/^cancel_reset:(.+)$/, async (ctx) => {
   await ctx.editMessageText("Payment reset cancelled.");
 });
 
-// /winner - Set monthly winner
+// /winner - Declare monthly winner, record event/declaration date, and show overall amount + unpaid overdue status
 bot.command("winner", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can set the monthly winner.");
@@ -700,6 +833,26 @@ bot.command("winner", async (ctx) => {
     }
     const note = parts.slice(noteStartIdx).join(" ").trim();
 
+    const currentEvent = readEvent();
+    const declarationDate =
+      currentEvent && currentEvent.date && parseIsoDateUtc(currentEvent.date)
+        ? currentEvent.date
+        : getTodayIsoLocal();
+
+    // Update event date to declaration date if not already set so overdue days count after event declaration
+    if (!currentEvent || !currentEvent.date) {
+      writeEvent({
+        title: (currentEvent && currentEvent.title) || `${month} Event`,
+        date: declarationDate,
+        time: (currentEvent && currentEvent.time) || ""
+      });
+    }
+
+    const summary = getPaymentSummary(users);
+    const unpaidUsers = users.filter((u) => getRemaining(u) > 0);
+    const daysAfter = getDaysAfterEvent(declarationDate);
+    syncOverdueDays(users, true);
+
     const winners = readWinners();
     createBackup("before-winner");
 
@@ -708,6 +861,10 @@ bot.command("winner", async (ctx) => {
       name: displayName,
       username: cleanUsername,
       note,
+      eventDate: declarationDate,
+      overallTarget: summary.totalTarget,
+      overallCollected: summary.totalPaid,
+      overallRemaining: summary.totalRemaining,
       setAt: new Date().toISOString()
     };
 
@@ -721,8 +878,23 @@ bot.command("winner", async (ctx) => {
     writeWinners(winners);
 
     const matchStatus = person ? "" : " (not in /accounts list)";
+    const unpaidLines =
+      unpaidUsers.length > 0
+        ? unpaidUsers.map((u) => {
+            const rem = getRemaining(u);
+            const dayNote = daysAfter > 0 ? `${daysAfter}d after event` : "0d after event";
+            return `  • ${u.name}: Left ${rem} (${dayNote})`;
+          })
+        : ["  • None — all paid"];
+
     await ctx.reply(
-      `Monthly winner for ${month} set to ${displayName}${cleanUsername ? ` (@${cleanUsername})` : ""}${note ? ` — ${note}` : ""}${matchStatus}.`
+      [
+        `Monthly Winner (${month}): ${displayName}${cleanUsername ? ` (@${cleanUsername})` : ""}${note ? ` — ${note}` : ""}${matchStatus}`,
+        `Event Date: ${declarationDate} | Days After Event: ${daysAfter}`,
+        `Overall Amount: Collected ${summary.totalPaid}/${summary.totalTarget} | Left: ${summary.totalRemaining}`,
+        `Unpaid (${unpaidUsers.length}):`,
+        ...unpaidLines
+      ].join("\n")
     );
   } catch (err) {
     console.error("Error in /winner:", err);
@@ -730,7 +902,7 @@ bot.command("winner", async (ctx) => {
   }
 });
 
-// /winners - View monthly winners
+// /winners - View monthly winners and overall amounts
 bot.command("winners", async (ctx) => {
   const winners = readWinners();
   if (!winners.length) {
@@ -740,13 +912,99 @@ bot.command("winners", async (ctx) => {
   const lines = winners.map((w) => {
     const handle = w.username ? ` (@${String(w.username).replace(/^@/, "")})` : "";
     const notePart = w.note ? ` — ${w.note}` : "";
-    return `- ${w.month || "Unknown"}: ${w.name || "Member"}${handle}${notePart}`;
+    const amtPart =
+      w.overallTarget !== undefined
+        ? ` | Overall: ${w.overallCollected || 0}/${w.overallTarget || 0} (Left: ${w.overallRemaining || 0})`
+        : "";
+    const datePart = w.eventDate ? ` | Event: ${w.eventDate}` : "";
+    return `- ${w.month || "Unknown"}: ${w.name || "Member"}${handle}${notePart}${datePart}${amtPart}`;
   });
 
   await ctx.reply(`Monthly Winners:\n${lines.join("\n")}`);
 });
 
-// /callout - Trigger callout menu
+// /delwinner - Owner only: delete a single month's winner
+bot.command("delwinner", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can delete a winner.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  const month = parts[1] || "";
+
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return ctx.reply("Usage: /delwinner YYYY-MM\nExample: /delwinner 2026-11");
+  }
+
+  const winners = readWinners();
+  const filtered = winners.filter((w) => w && w.month !== month);
+
+  if (filtered.length === winners.length) {
+    return ctx.reply(`No winner found for ${month}.`);
+  }
+
+  createBackup("before-delwinner");
+  writeWinners(filtered);
+  await ctx.reply(`Removed monthly winner for ${month}.`);
+});
+
+// /resetwinners - Owner only: clear all monthly winners with confirmation
+bot.command("resetwinners", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can reset the winners list.");
+  }
+
+  const winners = readWinners();
+  if (!winners.length) {
+    return ctx.reply("Winners list is already empty.");
+  }
+
+  const token = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  pendingWinnerResetConfirmations.set(token, {
+    expiresAt: Date.now() + 5 * 60 * 1000
+  });
+
+  await ctx.reply(
+    `Clear all ${winners.length} recorded monthly winner(s)?`,
+    Markup.inlineKeyboard([
+      [Markup.button.callback("Confirm Reset Winners", `confirm_reset_winners:${token}`)],
+      [Markup.button.callback("Cancel", `cancel_reset_winners:${token}`)]
+    ])
+  );
+});
+
+bot.action(/^confirm_reset_winners:(.+)$/, async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  const token = ctx.match[1];
+  const pending = pendingWinnerResetConfirmations.get(token);
+  pendingWinnerResetConfirmations.delete(token);
+
+  if (!pending || Date.now() > pending.expiresAt) {
+    await ctx.answerCbQuery("Reset request expired.", { show_alert: true });
+    return ctx.editMessageText("Winner reset request expired. Run /resetwinners again if needed.");
+  }
+
+  createBackup("before-reset-winners");
+  writeWinners([]);
+
+  await ctx.answerCbQuery("Winners list cleared!");
+  await ctx.editMessageText("All monthly winners have been reset.");
+});
+
+bot.action(/^cancel_reset_winners:(.+)$/, async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  pendingWinnerResetConfirmations.delete(ctx.match[1]);
+  await ctx.answerCbQuery("Cancelled.");
+  await ctx.editMessageText("Winner reset cancelled.");
+});
+
+// /callout - Trigger callout menu (overdue after event vs all unpaid)
 bot.command("callout", async (ctx) => {
   if (!isOwner(ctx)) {
     return ctx.reply("Only the bot owner can trigger /callout.");
@@ -756,7 +1014,7 @@ bot.command("callout", async (ctx) => {
   await ctx.reply(
     "Choose who to call out:",
     Markup.inlineKeyboard([
-      [Markup.button.callback("Past Due Only", "callout_past")],
+      [Markup.button.callback("Overdue After Event", "callout_past")],
       [Markup.button.callback("All Unpaid", "callout_all")]
     ])
   );
@@ -768,14 +1026,13 @@ bot.action("callout_past", async (ctx) => {
   }
 
   const users = readUsers();
-  const targets = users.filter(
-    (u) => getRemaining(u) > 0 && getDaysAfterEvent(u.dueDate, u.eventTime) > 0
-  );
+  const daysAfter = getDaysAfterEvent();
+  const targets = users.filter((u) => getRemaining(u) > 0 && daysAfter > 0);
 
   await ctx.answerCbQuery();
   const msg = buildCalloutMessage(targets);
   if (!msg) {
-    return ctx.reply("No past-due unpaid members found.");
+    return ctx.reply("No post-event overdue unpaid members found yet.");
   }
 
   const targetChatId = savedGroupId || (ctx.chat && ctx.chat.id);
@@ -864,6 +1121,12 @@ async function startBotWithRetry(delayMs = 5000) {
 }
 
 const server = http.createServer((req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  if (urlPath === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ status: "ok", uptime: process.uptime() }));
+    return;
+  }
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("OK");
 });
@@ -872,7 +1135,7 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`Health server listening on port ${PORT}`);
 });
 
-ensureDirs();
+initDb();
 startBotWithRetry();
 
 process.on("unhandledRejection", (reason) => {
@@ -885,9 +1148,11 @@ process.on("uncaughtException", (err) => {
 
 process.once("SIGINT", () => {
   bot.stop("SIGINT");
+  if (db) db.close();
   server.close();
 });
 process.once("SIGTERM", () => {
   bot.stop("SIGTERM");
+  if (db) db.close();
   server.close();
 });
