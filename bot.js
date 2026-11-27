@@ -19,6 +19,7 @@ const BACKUPS_DIR = path.join(DATA_DIR, "backups");
 const PROOFS_DIR = path.join(DATA_DIR, "proofs");
 
 const pendingResetConfirmations = new Map();
+const pendingWinnerResetConfirmations = new Map();
 
 function ensureDirs() {
   for (const dir of [BACKUPS_DIR, PROOFS_DIR]) {
@@ -744,6 +745,87 @@ bot.command("winners", async (ctx) => {
   });
 
   await ctx.reply(`Monthly Winners:\n${lines.join("\n")}`);
+});
+
+// /delwinner - Owner only: delete a single month's winner
+bot.command("delwinner", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can delete a winner.");
+  }
+
+  const parts = (ctx.message.text || "").trim().split(/\s+/);
+  const month = parts[1] || "";
+
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    return ctx.reply("Usage: /delwinner YYYY-MM\nExample: /delwinner 2026-11");
+  }
+
+  const winners = readWinners();
+  const filtered = winners.filter((w) => w && w.month !== month);
+
+  if (filtered.length === winners.length) {
+    return ctx.reply(`No winner found for ${month}.`);
+  }
+
+  createBackup("before-delwinner");
+  writeWinners(filtered);
+  await ctx.reply(`Removed monthly winner for ${month}.`);
+});
+
+// /resetwinners - Owner only: clear all monthly winners with confirmation
+bot.command("resetwinners", async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.reply("Only the bot owner can reset the winners list.");
+  }
+
+  const winners = readWinners();
+  if (!winners.length) {
+    return ctx.reply("Winners list is already empty.");
+  }
+
+  const token = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  pendingWinnerResetConfirmations.set(token, {
+    expiresAt: Date.now() + 5 * 60 * 1000
+  });
+
+  await ctx.reply(
+    `Clear all ${winners.length} recorded monthly winner(s)?`,
+    Markup.inlineKeyboard([
+      [Markup.button.callback("Confirm Reset Winners", `confirm_reset_winners:${token}`)],
+      [Markup.button.callback("Cancel", `cancel_reset_winners:${token}`)]
+    ])
+  );
+});
+
+bot.action(/^confirm_reset_winners:(.+)$/, async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  const token = ctx.match[1];
+  const pending = pendingWinnerResetConfirmations.get(token);
+  pendingWinnerResetConfirmations.delete(token);
+
+  if (!pending || Date.now() > pending.expiresAt) {
+    await ctx.answerCbQuery("Reset request expired.", { show_alert: true });
+    return ctx.editMessageText("Winner reset request expired. Run /resetwinners again if needed.");
+  }
+
+  createBackup("before-reset-winners");
+  writeWinners([]);
+
+  await ctx.answerCbQuery("Winners list cleared!");
+  await ctx.editMessageText("All monthly winners have been reset.");
+});
+
+bot.action(/^cancel_reset_winners:(.+)$/, async (ctx) => {
+  if (!isOwner(ctx)) {
+    return ctx.answerCbQuery("Owner only.", { show_alert: true });
+  }
+
+  pendingWinnerResetConfirmations.delete(ctx.match[1]);
+  await ctx.answerCbQuery("Cancelled.");
+  await ctx.editMessageText("Winner reset cancelled.");
 });
 
 // /callout - Trigger callout menu
